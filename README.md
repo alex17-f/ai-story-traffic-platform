@@ -93,6 +93,8 @@ Set `BOT_TOKEN`, `CHAT_ID`, `TELEGRAM_WEBHOOK_URL`, and a random `TELEGRAM_WEBHO
 
 Approval buttons only change workflow state. They never publish to Facebook.
 
+For the group’s manual, full-story workflow, see [the editorial pilot](STORY_EDITORIAL_PILOT.md). Test the exact Telegram export with `npm run test:telegram-export`.
+
 ## Create PostgreSQL Database
 
 For Vercel production, the easiest recommended option is **Neon Postgres through the Vercel Marketplace**. It attaches directly to the Vercel project and can create the required `DATABASE_URL` environment variable for Production/Preview/Development.

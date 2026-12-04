@@ -2,6 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { buildStoryBrief, carriesCopiedPassage, generatePolishedRussianStory, storyTextConfig } = require("./lib/story-quality");
 
 const PORT = Number(process.env.PORT || 4173);
 const ROOT = __dirname;
@@ -849,6 +850,7 @@ async function ensureGeneratedStoriesTable() {
     alter table generated_stories add column if not exists second_pass_used boolean not null default false;
     alter table generated_stories add column if not exists final_editorial_score integer not null default 0;
     alter table generated_stories add column if not exists final_safety_recommendation text;
+    alter table generated_stories add column if not exists story_quality jsonb;
     create index if not exists generated_stories_category_idx on generated_stories (category);
     create index if not exists generated_stories_score_idx on generated_stories (viral_prediction_score desc);
     create index if not exists generated_stories_created_at_idx on generated_stories (created_at desc);
@@ -1528,8 +1530,8 @@ async function persistGeneratedStories(stories) {
           viral_prediction_score, why_it_should_work, research_signals, facebook_signals,
           status, approval_required, publish_allowed, parent_draft_id, revision_type,
           revision_number, rewrite_reason, previous_editorial_score, expected_editorial_score,
-          second_pass_used, final_editorial_score, final_safety_recommendation, created_at, updated_at
-        ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
+          second_pass_used, final_editorial_score, final_safety_recommendation, created_at, updated_at, story_quality
+        ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
         on conflict (id) do update set
           title = excluded.title,
           category = excluded.category,
@@ -1555,6 +1557,7 @@ async function persistGeneratedStories(stories) {
           second_pass_used = excluded.second_pass_used,
           final_editorial_score = excluded.final_editorial_score,
           final_safety_recommendation = excluded.final_safety_recommendation,
+          story_quality = excluded.story_quality,
           updated_at = excluded.updated_at`,
         [
           story.id || crypto.randomUUID(),
@@ -1583,7 +1586,8 @@ async function persistGeneratedStories(stories) {
           Number(story.final_editorial_score || 0),
           story.final_safety_recommendation || "",
           pgColumnDate(story.created_at),
-          pgColumnDate(story.updated_at)
+          pgColumnDate(story.updated_at),
+          story.story_quality ? JSON.stringify(story.story_quality) : null
         ]
       );
     }
@@ -5440,8 +5444,8 @@ function contentSafetyFacebookRisk(text = "", draft = {}) {
     /real story/i,
     /unbelievable/i,
     /сенсац/i,
-    /шок/i,
-    /срочно/i,
+    /(?<!\p{L})шок(?:ирующ\p{L}*|ирован\p{L}*|а|е|ом)?(?!\p{L})/iu,
+    /(?<!\p{L})срочно(?!\p{L})/iu,
     /ставь лайк/i
   ]);
   if (sensational) issues.push("В тексте есть слишком агрессивные или кликбейтные фразы.");
@@ -5570,7 +5574,12 @@ async function checkContentSafetyDraft(ref = "1", options = {}) {
   const text = contentSafetyTextFromDraft(draft);
   const originality = contentSafetyOriginalityRisk(text, draft);
   const facebook = contentSafetyFacebookRisk(text, draft);
-  const quality = contentSafetyQualityRisk(text, draft);
+  // The legacy keyword/dialogue heuristic trains old templates. A prose draft
+  // that passed the independent reviewer and deterministic gate uses those
+  // checks for style; the separate originality, platform, and policy checks remain.
+  const quality = draft.story_quality?.ready === true && draft.story_quality.engine === "openai"
+    ? { score: 0, risk: "low", issues: [], suggestions: [] }
+    : contentSafetyQualityRisk(text, draft);
   const policy = contentSafetyPolicyRisk(text);
   const issues = [
     ...originality.issues.map((message) => ({ type: "originality", message })),
@@ -5956,13 +5965,17 @@ async function createEditorialReviewForDraft(ref = "1", options = {}) {
     { score: humanScore, weight: 0.8 },
     { score: originalityScore, weight: 0.8 }
   ]);
-  const publicationReadiness = safetyReview.recommendation === "reject" || editorialScore < 55
+  // New Russian originals carry a separate prose gate. Legacy drafts keep the prior rubric.
+  const proseGate = draft.story_quality;
+  const publicationReadiness = safetyReview.recommendation === "reject"
     ? "reject"
-    : safetyReview.recommendation === "needs_edit" || editorialScore < 78
-      ? "needs_edit"
-      : editorialScore >= 86
-        ? "ready"
-        : "review";
+    : proseGate
+      ? proseGate.ready && safetyReview.recommendation === "safe" ? "ready" : "needs_edit"
+      : editorialScore < 55
+        ? "reject"
+        : safetyReview.recommendation === "needs_edit" || editorialScore < 78
+          ? "needs_edit"
+          : editorialScore >= 86 ? "ready" : "review";
   const scores = {
     hook_score: hookScore,
     opening_score: openingScore,
@@ -9887,12 +9900,12 @@ function viralPredictionScore(researchSignals, facebookSignals, length) {
   return Math.max(1, Math.min(100, researchBase + fbBase + lengthBoost));
 }
 
-async function generateOriginalStoryV2(payload = {}) {
+async function generateOriginalStoryV2(payload = {}, { allowExternal = false, deadline = Date.now() + 23500 } = {}) {
   const category = normalizeResearchCategory(payload.category || "betrayal");
   const length = normalizeGeneratedLength(payload.length || "medium");
   const language = String(payload.language || "ru").toLowerCase().startsWith("en") ? "en" : "ru";
   let researchSignals = topResearchSignalsForStory(category, 8);
-  if (!researchSignals.some((item) => item.source_status === "live_search")) {
+  if (allowExternal && language !== "ru" && !researchSignals.some((item) => item.source_status === "live_search")) {
     await runInternetStoryResearch({ category, limit: 20 });
     researchSignals = topResearchSignalsForStory(category, 8);
   }
@@ -9956,12 +9969,31 @@ async function generateOriginalStoryV2(payload = {}) {
   commitNarrativeBatchMemory(sharedBatchMemory, bestCandidate?.memory);
   const profile = bestCandidate.profile;
   const diversity = bestCandidate.diversity;
-  const draft = bestCandidate.draft;
+  const referencePassages = language === "ru" && allowExternal ? [
+    ...readGeneratedStories().slice(0, 60).map(item => item.full_story),
+    ...readFacebookPosts().slice(0, 60).map(item => item.message),
+    ...readResearchStories().slice(0, 60).map(item => item.summary)
+  ] : [];
+  const polished = language === "ru" ? await generatePolishedRussianStory({
+    brief: buildStoryBrief({ category, frame: diversity.frame_id, emotion, length, variant: baseFrameIndex }),
+    length,
+    fallback: bestCandidate.draft,
+    config: allowExternal ? storyTextConfig() : {},
+    similarityCheck: (candidate) => ({
+      ...generatedStorySimilarityCheck(candidate),
+      copied_passage: carriesCopiedPassage(candidate.full_story, referencePassages)
+    }),
+    deadline
+  }) : null;
+  const draft = polished?.draft || bestCandidate.draft;
+  const selectedSimilarity = polished?.similarity || bestCandidate.generationSimilarity;
   const generationSimilarity = {
-    ...bestCandidate.generationSimilarity,
-    warning: bestCandidate.generationSimilarity.similarity_score >= 38
+    ...selectedSimilarity,
+    attempts: polished ? polished.quality.attempts : bestCandidate.generationSimilarity.attempts,
+    narrative_frame: diversity.frame_id,
+    warning: selectedSimilarity.similarity_score >= 38
       ? "generated_similarity_remains_high_after_retries"
-      : bestCandidate.generationSimilarity.attempts > 1
+      : !polished && bestCandidate.generationSimilarity.attempts > 1
         ? "generated_regenerated_for_originality"
         : ""
   };
@@ -9976,6 +10008,7 @@ async function generateOriginalStoryV2(payload = {}) {
     hook: draft.hook,
     full_story: draft.full_story,
     moral: draft.moral,
+    ...(polished ? { story_quality: polished.quality } : {}),
     image_prompt: imagePromptForGeneratedStory(draft, profile),
     viral_prediction_score: score,
     why_it_should_work: [
@@ -9985,7 +10018,9 @@ async function generateOriginalStoryV2(payload = {}) {
       generationSimilarity.warning ? `Pre-safety similarity check: ${generationSimilarity.warning}, score ${generationSimilarity.similarity_score}.` : `Pre-safety similarity check passed, score ${generationSimilarity.similarity_score}.`,
       `Style Brain guidance: ${styleGuidance.opening_style}, ${styleGuidance.dialogue_density}, ${styleGuidance.paragraph_rhythm}.`,
       `Emotion Engine guidance: ${emotionGuidance.rhythm || "slow-build emotional escalation"}, peak near ${emotionGuidance.peak_position || 70}%, ending with ${emotionGuidance.ending_emotion || "relief"}.`,
-      "Original draft: new characters, new setting, new ending, no copied text."
+      polished?.quality.engine === "local_template"
+        ? "Local template draft; not approved as original prose."
+        : "Original prose requested. Similarity screening is not a guarantee of originality."
     ].join(" "),
     research_signals: researchSignals,
     facebook_signals: facebookSignals,
@@ -10036,8 +10071,10 @@ async function generateOriginalStoryV2(payload = {}) {
   };
 }
 
-async function generateOriginalStoriesV2(payload = {}) {
+async function generateOriginalStoriesV2(payload = {}, { allowExternal = false } = {}) {
   const count = Math.max(1, Math.min(Number(payload.count || 3), 8));
+  // Bound network time across the batch; Telegram/Vercel requests have a shared time limit.
+  const deadline = Date.now() + 23500;
   const generated = [];
   const contentSafetyReviews = [];
   const emotionTimelines = [];
@@ -10051,7 +10088,7 @@ async function generateOriginalStoriesV2(payload = {}) {
       variant_index: index,
       frame_index: batchFrameOffset + index,
       batch_memory: batchMemory
-    });
+    }, { allowExternal, deadline });
     generated.push({
       ...result.story,
       emotion_timeline: result.emotion_timeline || null,
@@ -12216,7 +12253,7 @@ function telegramConfigStatus() {
 
 let telegramDryRunMessageId = 900000;
 
-async function telegramApi(method, payload = {}) {
+async function telegramApi(method, payload = {}, multipart = false) {
   if (!process.env.BOT_TOKEN) return null;
   if (process.env.TELEGRAM_DRY_RUN === "true") {
     telegramDryRunMessageId += 1;
@@ -12233,8 +12270,8 @@ async function telegramApi(method, payload = {}) {
   }
   const response = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/${method}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload)
+    headers: multipart ? undefined : { "content-type": "application/json" },
+    body: multipart ? payload : JSON.stringify(payload)
   });
   return response.json();
 }
@@ -13249,15 +13286,19 @@ async function updateGeneratedDraftStatusByNumber(numberText, status) {
   return updated.find((item) => item.id === draft.id);
 }
 
-async function telegramGenerateStory(chatId, args = []) {
-  const { category, count } = parseTelegramCategoryAndCount(args, "betrayal", 3);
-  const result = await generateOriginalStoriesV2({ category, length: "medium", count });
+async function telegramGenerateStory(chatId, args = [], allowExternal = false) {
+  const parts = [...args];
+  const format = { "короткая": "short", "средняя": "medium", "длинная": "long" };
+  const first = String(parts[0] || "").toLowerCase();
+  const length = Object.hasOwn(format, first) ? format[parts.shift().toLowerCase()] : "medium";
+  const { category, count } = parseTelegramCategoryAndCount(parts, "betrayal", 1);
+  const result = await generateOriginalStoriesV2({ category, length, count }, { allowExternal });
   const previews = result.stories.map((story, index) => [
     `${index + 1}. ${story.title}`,
     `эмоция: ${telegramRuLabel(story.emotion)}`,
-    `прогноз интереса: ${story.viral_prediction_score}/100`,
+    `объём: ${story.story_quality?.word_count ?? "не проверен"} слов`,
     `редакционная оценка: ${story.editorial_review?.editorial_score || "ожидается"}/100`,
-    `готовность: ${telegramRuLabel(story.editorial_review?.publication_readiness || "pending")}`,
+    `проверка текста: ${story.story_quality?.ready && story.content_safety_review?.recommendation === "safe" ? "пройдена, прочитайте перед публикацией" : "не пройдена, выгрузка закрыта"}`,
     `крючок: ${story.hook}`
   ].join("\n")).join("\n\n");
   const text = [
@@ -13273,6 +13314,7 @@ async function telegramGenerateStory(chatId, args = []) {
     "/черновик 1 — прочитать полностью",
     "/проверить_историю 1 — редакторский отчёт",
     "/одобрить 1 или /отклонить 1 — принять решение по черновику",
+    "/текст_для_фейсбука 1 — забрать полный одобренный текст",
     "",
     "Ничего не опубликовано."
   ].join("\n");
@@ -13827,11 +13869,54 @@ async function telegramDraftDetails(chatId, numberText) {
   return sendTelegramLongMessage(chatId, header, mainTelegramKeyboard());
 }
 
+async function telegramExportFullStory(chatId, ref = "1") {
+  if (!process.env.CHAT_ID || String(chatId) !== String(process.env.CHAT_ID)) {
+    return sendTelegramMessage(chatId, "Выгрузка доступна только владельцу.");
+  }
+  const draft = generatedDraftByRef(ref);
+  if (!draft) return sendTelegramMessage(chatId, "История не найдена. Номера есть в /черновики.", mainTelegramKeyboard());
+  if (draft.status !== "approved") {
+    return sendTelegramMessage(chatId, "Здесь можно забрать только одобренную историю. Сначала прочитайте черновик и одобрите его.", mainTelegramKeyboard());
+  }
+  if (draft.story_quality?.ready === false) {
+    return sendTelegramMessage(chatId, "История не прошла проверку текста. Для публикации выберите другую или доработайте эту.", mainTelegramKeyboard());
+  }
+  const safety = latestContentSafetyReviewForDraft(draft.id);
+  if (draft.story_quality && safety?.recommendation !== "safe") {
+    return sendTelegramMessage(chatId, "История не прошла проверку безопасности и оригинальности. Выберите другой черновик.", mainTelegramKeyboard());
+  }
+  const story = String(draft.full_story || "").trim();
+  const title = String(draft.title || "").trim();
+  if (!story) return sendTelegramMessage(chatId, "У этой истории нет полного текста.", mainTelegramKeyboard());
+  const alreadyHasTitle = title && story.split(/\r?\n/, 1)[0].trim() === title;
+  const text = title && !alreadyHasTitle ? `${title}\n\n${story}` : story;
+  let result;
+  if (text.length <= 4096) {
+    result = await telegramApi("sendMessage", { chat_id: chatId, text, link_preview_options: { is_disabled: true } });
+  } else {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("document", new Blob([text], { type: "text/plain;charset=utf-8" }), "story-for-facebook.txt");
+    result = await telegramApi("sendDocument", form, true);
+  }
+  if (!result?.ok) return sendTelegramMessage(chatId, "Telegram не принял текст. Попробуйте ещё раз.", mainTelegramKeyboard());
+  return result;
+}
+
 async function telegramApproveCommand(chatId, id) {
   if (!id) return telegramDrafts(chatId);
   if (/^\d+$/.test(String(id))) {
+    const selected = generatedDraftByNumber(id);
+    if (selected?.story_quality?.ready === false) {
+      return sendTelegramMessage(chatId, "Этот черновик не прошёл проверку текста. Доработайте его или выберите другую историю.", mainTelegramKeyboard());
+    }
+    if (selected?.story_quality && latestContentSafetyReviewForDraft(selected.id)?.recommendation !== "safe") {
+      return sendTelegramMessage(chatId, "Черновик не прошёл проверку безопасности и оригинальности.", mainTelegramKeyboard());
+    }
     const draft = await updateGeneratedDraftStatusByNumber(id, "approved");
-    return sendTelegramMessage(chatId, draft ? `Черновик ${id} одобрен: ${escapeHtml(draft.title)}\nСтатус: ${escapeHtml(telegramRuLabel(draft.status))}\n\nМатериал не опубликован. Для публикации всё ещё требуется отдельное ручное решение.` : "Черновик не найден. Используйте /черновики, чтобы увидеть номера 1-10.", mainTelegramKeyboard());
+    return sendTelegramMessage(chatId, draft ? `Черновик ${id} одобрен: ${escapeHtml(draft.title)}\nМатериал не опубликован.` : "Черновик не найден. Используйте /черновики, чтобы увидеть номера 1-10.", draft ? {
+      inline_keyboard: [[{ text: "📋 Забрать полный текст", callback_data: `copy_story:${draft.id}` }]]
+    } : mainTelegramKeyboard());
   }
   const result = setStoryStatusFromTelegram(id, "approve");
   return sendTelegramMessage(chatId, result ? `✅ Одобрено: ${escapeHtml(result.title)}\nСтатус: ${escapeHtml(telegramRuLabel(result.status))}\n\nАвтоматической публикации не было.` : "История не найдена.", mainTelegramKeyboard());
@@ -14336,7 +14421,9 @@ async function telegramHelp(chatId) {
     "/старт — главное меню",
     "/статус — статус системы",
     "/поиск измена — найти идеи и тренды",
-    "/создать измена 3 — создать 3 черновика",
+    "/создать короткая семья — создать одну историю на 250–400 слов",
+    "/создать средняя семья — создать одну историю на 500–750 слов",
+    "/текст_для_фейсбука 1 — чистый полный текст после одобрения",
     "/черновики — последние черновики",
     "/черновик 1 — полный текст черновика",
     "/картинка 1 — создать 3 промпта картинки",
@@ -14583,6 +14670,7 @@ async function handleTelegramCallback(callback) {
   }
   await telegramApi("answerCallbackQuery", { callback_query_id: callback.id });
   if (data.startsWith("pkg:")) return handlePublishingPackageCallback(chatId, data);
+  if (data.startsWith("copy_story:")) return telegramExportFullStory(chatId, data.slice("copy_story:".length));
   if (data === "menu:start") return telegramStart(chatId);
   if (data === "menu:stories") return telegramStories(chatId);
   if (data === "menu:images") return telegramImageQueueV2(chatId);
@@ -14652,7 +14740,7 @@ async function completeTelegramUpdate(updateId, status = "processed", errorMessa
   await persistTelegramUpdates([item]);
 }
 
-async function handleTelegramUpdate(update = {}) {
+async function handleTelegramUpdate(update = {}, { trustedSource = false } = {}) {
   const claim = await claimTelegramUpdate(update);
   if (!claim.claimed) {
     return {
@@ -14663,7 +14751,7 @@ async function handleTelegramUpdate(update = {}) {
     };
   }
   try {
-    if (update.message) await handleTelegramMessage(update.message);
+    if (update.message) await handleTelegramMessage(update.message, { trustedSource });
     if (update.callback_query) await handleTelegramCallback(update.callback_query);
     await completeTelegramUpdate(claim.update_id, "processed");
     return {
@@ -14678,7 +14766,7 @@ async function handleTelegramUpdate(update = {}) {
   }
 }
 
-async function handleTelegramMessage(message) {
+async function handleTelegramMessage(message, { trustedSource = false } = {}) {
   const chatId = message.chat.id;
   const text = (message.text || "").trim();
   const { command, args } = telegramCommandParts(text);
@@ -14699,7 +14787,10 @@ async function handleTelegramMessage(message) {
   if (command === "/load_posts" || command === "/загрузить_посты") return telegramLoadPosts(chatId);
   if (command === "/analyze" || command === "/анализ") return telegramAnalyze(chatId);
   if (command === "/research" || command === "/поиск") return telegramResearch(chatId, args.join(" "));
-  if (command === "/generate" || command === "/создать") return telegramGenerateStory(chatId, args);
+  if (command === "/generate" || command === "/создать") {
+    const allowExternal = trustedSource && Boolean(process.env.BOT_TOKEN && process.env.CHAT_ID);
+    return telegramGenerateStory(chatId, args, allowExternal);
+  }
   if (command === "/ideas") return telegramIdeas(chatId);
   if (command === "/plan") return telegramPlan(chatId);
   if (command === "/schedule" || command === "/план") return telegramSchedule(chatId, args);
@@ -14743,6 +14834,7 @@ async function handleTelegramMessage(message) {
   if (command === "/compare" || command === "/сравнить") return telegramCompareDrafts(chatId, args[0] || "1", args[1] || "2");
   if (command === "/stats" || command === "/статистика") return telegramStats(chatId);
   if (command === "/drafts" || command === "/черновики") return telegramDrafts(chatId);
+  if (command === "/facebook_text" || command === "/текст_для_фейсбука") return telegramExportFullStory(chatId, args[0]);
   if (command === "/draft" || command === "/черновик") return telegramDraftDetails(chatId, args[0]);
   if (command === "/approve" || command === "/одобрить") return telegramApproveCommand(chatId, args[0]);
   if (command === "/reject" || command === "/отклонить") return telegramRejectCommand(chatId, args[0]);
@@ -14779,7 +14871,7 @@ async function pollTelegram() {
     const result = await telegramApi("getUpdates", { offset: telegramOffset, timeout: 20, allowed_updates: ["message", "callback_query"] });
     for (const update of result?.result || []) {
       telegramOffset = update.update_id + 1;
-      await handleTelegramUpdate(update);
+      await handleTelegramUpdate(update, { trustedSource: true });
     }
   } catch (error) {
     console.warn(`Telegram polling failed: ${error.message}`);
@@ -16712,6 +16804,41 @@ function requestQuery(req) {
   return Object.fromEntries(url.searchParams.entries());
 }
 
+const privateEditorWebPages = new Set([
+  "/admin", "/facebook-setup-wizard", "/facebook-connect", "/audience-insights", "/telegram-center",
+  "/project-brain", "/style-brain", "/emotion-engine", "/content-safety", "/editorial-board",
+  "/ai-autopilot", "/ai-autopilot-v1", "/production-status", "/auth/facebook/start", "/auth/facebook/callback"
+]);
+
+function storyEditorWebIsPrivate() {
+  return process.env.ENABLE_OPENAI_STORIES === "true" || Boolean(process.env.EDITOR_ADMIN_PASSWORD);
+}
+
+function requireStoryEditorWebOwner(req, res) {
+  const password = process.env.EDITOR_ADMIN_PASSWORD;
+  if (!password || req.headers["sec-fetch-site"] === "cross-site") {
+    res.writeHead(403, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+    res.end("Редактор доступен владельцу в Telegram.");
+    return false;
+  }
+  const supplied = String(req.headers.authorization || "");
+  const expected = "Basic " + Buffer.from("editor:" + password).toString("base64");
+  if (crypto.timingSafeEqual(
+    crypto.createHash("sha256").update(supplied).digest(),
+    crypto.createHash("sha256").update(expected).digest()
+  )) {
+    res.setHeader("cache-control", "no-store");
+    return true;
+  }
+  res.writeHead(401, {
+    "content-type": "text/plain; charset=utf-8",
+    "www-authenticate": 'Basic realm="Story editor", charset="UTF-8"',
+    "cache-control": "no-store"
+  });
+  res.end("Требуется вход в редактор.");
+  return false;
+}
+
 async function handleApi(req, res, pathname) {
   if (pathname === "/api/telegram/status" && req.method === "GET") {
     const config = telegramConfigStatus();
@@ -16731,7 +16858,12 @@ async function handleApi(req, res, pathname) {
   if (pathname === "/api/telegram/webhook" && req.method === "POST") {
     const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET || "";
     const receivedSecret = String(req.headers["x-telegram-bot-api-secret-token"] || "");
-    if (expectedSecret && receivedSecret !== expectedSecret) {
+    const verifiedSecret = Boolean(expectedSecret) &&
+      crypto.timingSafeEqual(
+        crypto.createHash("sha256").update(expectedSecret).digest(),
+        crypto.createHash("sha256").update(receivedSecret).digest()
+      );
+    if ((expectedSecret || process.env.ENABLE_OPENAI_STORIES === "true") && !verifiedSecret) {
       console.warn("Telegram webhook rejected: secret token mismatch.");
       return sendJson(res, 403, {
         ok: false,
@@ -16741,7 +16873,7 @@ async function handleApi(req, res, pathname) {
     }
     try {
       const update = await parseBody(req);
-      const result = await handleTelegramUpdate(update);
+      const result = await handleTelegramUpdate(update, { trustedSource: verifiedSecret });
       return sendJson(res, 200, result);
     } catch (error) {
       console.warn(`Telegram webhook failed: ${error.message}`);
@@ -17445,6 +17577,11 @@ async function router(req, res) {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     const pathname = decodeURIComponent(url.pathname);
 
+    const telegramIngress = req.method === "POST" &&
+      (pathname === "/api/telegram/webhook" || pathname === "/api/telegram/send-package");
+    const privateRoute = privateEditorWebPages.has(pathname) || pathname.startsWith("/story-preview/") ||
+      (pathname.startsWith("/api/") && !telegramIngress);
+    if (storyEditorWebIsPrivate() && privateRoute && !requireStoryEditorWebOwner(req, res)) return;
     if (pathname.startsWith("/api/")) return handleApi(req, res, pathname);
     if (pathname.startsWith("/assets/") || pathname === "/styles.css" || pathname === "/admin.js") {
       if (serveStatic(res, pathname)) return;
@@ -17474,7 +17611,9 @@ async function router(req, res) {
       const code = pathname.split("/").filter(Boolean)[1];
       const stories = readStories();
       const story = stories.find((item) => item.short_code === code);
-      if (!story) return send(res, 404, layout("История не найдена", `${renderHeader()}<main class="empty-state"><h1>Ссылка не найдена</h1></main>`));
+      if (!story || (storyEditorWebIsPrivate() && story.status !== "published")) {
+        return send(res, 404, layout("История не найдена", `${renderHeader()}<main class="empty-state"><h1>Ссылка не найдена</h1></main>`));
+      }
       story.clicks = Number(story.clicks || 0) + 1;
       story.updated_at = new Date().toISOString();
       await writeStories(stories.map((item) => item.id === story.id ? story : item));
