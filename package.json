@@ -12,7 +12,9 @@
     "db:migrate": "node scripts/migrate.js",
     "db:import-json": "node scripts/import-json-to-postgres.js",
     "test:telegram-export": "node scripts/test-telegram-story-export.js",
-    "test:story-quality": "node scripts/test-story-quality.js && node scripts/test-story-quality-api.js"
+    "test:story-quality": "node scripts/test-story-quality.js && node scripts/test-story-quality-api.js",
+    "test:family": "node scripts/test-longform-writer.js && node scripts/test-family-archive.js && node scripts/test-owner-workflow.js",
+    "test": "npm run check && npm run check:telegram-ru && npm run test:story-quality && npm run test:telegram-export && npm run test:family && npm run test:rc1"
   },
   "dependencies": {
     "pg": "^8.13.1"

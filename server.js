@@ -2,8 +2,11 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { buildStoryBrief, carriesCopiedPassage, generatePolishedRussianStory, storyTextConfig } = require("./lib/story-quality");
+const { buildStoryBrief, inspectStory, generatePolishedRussianStory, storyTextConfig } = require("./lib/story-quality");
 
+const { screenArchive, familyBrief, facebookExcerpt } = require("./lib/archive");
+const { generateFeatureStory } = require("./lib/feature-story");
+const { validateLongformDraft } = require("./lib/longform-writer");
 const PORT = Number(process.env.PORT || 4173);
 const ROOT = __dirname;
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, "data");
@@ -305,9 +308,10 @@ function readGeneratedStories() {
 }
 
 async function writeGeneratedStories(items) {
+  const prior = new Map(storageCache.generatedStories.map(item => [item.id, item]));
+  await persistGeneratedStories(items.filter(item => prior.get(item.id) !== item));
   storageCache.generatedStories = items;
   writeJsonBackup(GENERATED_STORIES_FILE, items);
-  await persistGeneratedStories(items);
   const brain = readProjectBrain();
   const currentResearch = brain.internet_research && typeof brain.internet_research === "object"
     ? brain.internet_research
@@ -468,9 +472,10 @@ function readContentSafetyReviews() {
 }
 
 async function writeContentSafetyReviews(items) {
+  const prior = new Map(storageCache.contentSafetyReviews.map(item => [item.id, item]));
+  await persistContentSafetyReviews(items.filter(item => prior.get(item.id) !== item));
   storageCache.contentSafetyReviews = items;
   writeJsonBackup(CONTENT_SAFETY_REVIEWS_FILE, items);
-  await persistContentSafetyReviews(items);
   return items;
 }
 
@@ -1592,6 +1597,7 @@ async function persistGeneratedStories(stories) {
       );
     }
   } catch (error) {
+    if (process.env.VERCEL || process.env.NODE_ENV === "production") throw error;
     console.warn(`PostgreSQL generated_stories persist failed: ${error.message}`);
   }
 }
@@ -2191,6 +2197,7 @@ async function persistContentSafetyReviews(items) {
       );
     }
   } catch (error) {
+    if (process.env.VERCEL || process.env.NODE_ENV === "production") throw error;
     console.warn(`PostgreSQL content_safety_reviews persist failed: ${error.message}`);
   }
 }
@@ -2893,42 +2900,46 @@ function renderTelegramCenter() {
     </main>`);
 }
 
-function renderHome() {
-  const stories = readStories().filter((story) => story.status === "published");
+function readerHeader() {
+  return '<header class="site-header reader-header"><a class="brand" href="/">Увлекательные истории</a><a href="/#stories">Все рассказы</a></header>';
+}
+
+function renderHome(category = "") {
+  const stories = readStories().filter((story) => story.status === "published" &&
+    (!categories.includes(category) || story.category === category));
   const newest = [...stories].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   const popular = [...stories].sort((a, b) => (b.views + b.clicks) - (a.views + a.clicks));
   const cards = (items) => items.map((story) => `<article class="story-card">
-    <a href="/story/${story.slug}">
+    <a href="/story/${encodeURIComponent(story.slug)}">
       <img src="${escapeHtml(story.image || "/assets/default-story-cover.png")}" alt="">
       <span>${escapeHtml(story.category)}</span>
       <h3>${escapeHtml(story.title)}</h3>
-      <p>${escapeHtml(story.facebook_text.slice(0, 150))}...</p>
+      <p>${escapeHtml(shortText(String(story.facebook_text || story.website_text || ""), 150))}</p>
     </a>
   </article>`).join("");
 
-  return layout("Жизненные истории", `${renderHeader()}
+  return layout("Увлекательные истории", `${readerHeader()}
     <main>
       <section class="hero">
         <div>
-          <p class="kicker">Истории, которые хочется дочитать</p>
-          <h1>Продолжения жизненных историй</h1>
-          <p>Семья, любовь, выбор, ошибки и неожиданные повороты судьбы. Крупный текст, спокойный дизайн и удобное чтение с телефона.</p>
+          <p class="kicker">Семейные рассказы</p>
+          <h1>Увлекательные истории</h1>
+          <p>О взрослых детях, родителях и разговорах, на которые мы годами не решаемся.</p>
         </div>
       </section>
 
       <section class="content-band">
         <div class="section-title">
-          <h2>Новые истории</h2>
-          <a href="/admin">Добавить историю</a>
+          <h2 id="stories">${categories.includes(category) ? escapeHtml(category) : "Новые истории"}</h2>
         </div>
-        <div class="story-grid">${cards(newest)}</div>
+        <div class="story-grid">${cards(newest) || "<p>Здесь появятся новые рассказы.</p>"}</div>
       </section>
 
       <section class="content-band muted">
         <div class="section-title">
           <h2>Популярные истории</h2>
         </div>
-        <div class="story-grid">${cards(popular)}</div>
+        <div class="story-grid">${cards(popular.slice(0, 3))}</div>
       </section>
 
       <section class="content-band">
@@ -2936,7 +2947,7 @@ function renderHome() {
         <div class="category-list">${categories.map((cat) => `<a href="/?category=${encodeURIComponent(cat)}">${escapeHtml(cat)}</a>`).join("")}</div>
       </section>
     </main>
-    <footer class="footer">AI Story Traffic Platform MVP</footer>`);
+    <footer class="footer">Увлекательные истории · Художественная проза</footer>`);
 }
 
 async function renderStory(req, story, options = {}) {
@@ -2947,11 +2958,16 @@ async function renderStory(req, story, options = {}) {
     .concat(published.filter((item) => item.category !== story.category))
     .slice(0, 3);
   const next = published[0] || story;
-  const paragraphs = story.website_text.split(/\n+/).filter(Boolean);
+  const full = String(story.website_text || "").trim();
+  const teaser = String(story.facebook_text || "").trim();
+  const paragraphs = full.split(/\n+/).filter(Boolean);
+  const at = teaser && full.startsWith(teaser) && /^\r?\n/.test(full.slice(teaser.length))
+    ? teaser.split(/\n+/).filter(Boolean).length : -1;
+  const jump = at > 0 && at < paragraphs.length ? '<a href="#continue" class="jump-to-story">Читали начало в Facebook? Перейти к продолжению ↓</a>' : "";
   const midpoint = Math.max(1, Math.floor(paragraphs.length / 2));
   const body = paragraphs.map((paragraph, index) => {
-    const html = `<p>${escapeHtml(paragraph)}</p>`;
-    return index === midpoint ? `${adBlock("Внутри текста")}${html}` : html;
+    const html = `<p${index === at ? ' id="continue"' : ''}>${escapeHtml(paragraph)}</p>`;
+    return options.preview && index === midpoint ? `${adBlock("Внутри текста")}${html}` : html;
   }).join("");
 
   if (options.countView !== false) {
@@ -2972,32 +2988,32 @@ async function renderStory(req, story, options = {}) {
     });
   }
 
-  return layout(story.title, `${renderHeader()}
+  return layout(story.title, `${readerHeader()}
     <main class="reader">
       ${options.preview ? `<p class="connect-alert"><strong>Preview only.</strong> This story is not published. Facebook publishing remains disabled.</p>` : ""}
-      ${adBlock("Верх страницы")}
+      ${options.preview ? adBlock("Верх страницы") : ""}
       <article class="story-page">
         <p class="kicker">${escapeHtml(story.category)}</p>
         <h1>${escapeHtml(story.title)}</h1>
+        ${jump}
         <img class="story-hero" src="${escapeHtml(story.image || "/assets/default-story-cover.png")}" alt="">
         <div class="story-text">${body}</div>
       </article>
-      ${adBlock("После текста")}
+      ${options.preview ? adBlock("После текста") : ""}
       <section class="related">
         <div class="section-title">
           <h2>Похожие истории</h2>
           <a href="/">Все истории</a>
         </div>
         <div class="story-grid">${related.map((item) => `<article class="story-card">
-          <a href="/story/${item.slug}">
+          <a href="/story/${encodeURIComponent(item.slug)}">
             <img src="${escapeHtml(item.image || "/assets/default-story-cover.png")}" alt="">
             <span>${escapeHtml(item.category)}</span>
             <h3>${escapeHtml(item.title)}</h3>
           </a>
         </article>`).join("")}</div>
       </section>
-      <a class="read-more-button" href="/story/${next.slug}">Читать ещё</a>
-      <a class="next-button" href="/story/${next.slug}">Следующая история</a>
+      ${published.length ? `<a class="next-button" href="/story/${encodeURIComponent(next.slug)}">Следующая история</a>` : ""}
     </main>`);
 }
 
@@ -3476,6 +3492,17 @@ function buildFacebookFragment(draft = {}, recommendation = buildFacebookFragmen
   const target = recommendation.target_characters || { min: 800, max: 1200 };
   const hook = stripLinks(draft.hook || draft.title || "").trim();
   const story = stripLinks(draft.full_story || draft.moral || "").trim();
+  if (draft.story_quality?.format === "feature") {
+    const half = facebookExcerpt(story);
+    if (half) return {
+      text: half,
+      metrics: { characters: half.length, words: textWordCount(half), paragraphs: textParagraphCount(half),
+        full_story_characters: story.length, story_share_percent: Math.round(100 * half.length / story.length),
+        recommended_characters: { min: Math.floor(story.length * 0.4), max: Math.ceil(story.length * 0.6) },
+        recommendation_confidence: recommendation.confidence_score, recommendation_evidence: "paragraph_boundary",
+        break_point: "end_of_scene", link_in_post: false }
+    };
+  }
   const paragraphs = story.split(/\n+/).map((item) => item.trim()).filter(Boolean);
   const selected = hook ? [hook] : [];
   for (const paragraph of paragraphs) {
@@ -5356,19 +5383,19 @@ function contentSafetyTokens(text = "") {
 }
 
 function contentSafetySimilarity(a = "", b = "") {
-  const left = contentSafetyTokens(a);
+  const left = a instanceof Set ? a : new Set(contentSafetyTokens(a));
   const right = contentSafetyTokens(b);
-  if (!left.length || !right.length) return 0;
-  const rightSet = new Set(right);
-  const intersection = left.filter((word) => rightSet.has(word)).length;
-  const union = new Set([...left, ...right]).size;
-  return Math.round((intersection / Math.max(1, union)) * 100);
+  if (!left.size || !right.length) return 0;
+  let common = 0;
+  for (const word of right) if (left.has(word)) common++;
+  return Math.round(100 * common / (left.size + right.length - common));
 }
 
 function contentSafetyMaxSimilarity(text = "", sources = []) {
   let best = { score: 0, source_type: "", source_reference: "" };
+  const terms = new Set(contentSafetyTokens(text));
   for (const source of sources) {
-    const score = contentSafetySimilarity(text, source.text || "");
+    const score = contentSafetySimilarity(terms, source.text || "");
     if (score > best.score) {
       best = {
         score,
@@ -5411,7 +5438,7 @@ function contentSafetyReferenceSources(currentDraftId = "", currentDraft = {}) {
       source_reference: item.id,
       text: contentSafetyTextFromDraft(item)
     }));
-  const posts = readFacebookPosts().slice(0, 100).map((item) => ({
+  const posts = readFacebookPosts().map((item) => ({
     source_type: "facebook",
     source_reference: item.facebook_post_id || item.id || item.permalink_url,
     text: item.message || ""
@@ -5533,13 +5560,17 @@ function contentSafetyOriginalityRisk(text = "", draft = {}) {
   const competitors = contentSafetyMaxSimilarity(text, sources.competitors);
   const drafts = contentSafetyMaxSimilarity(text, sources.drafts);
   const posts = contentSafetyMaxSimilarity(text, sources.posts);
-  const maxScore = Math.max(research.score, competitors.score, drafts.score, posts.score);
+  const archive = archiveScreen(draft);
+  const maxScore = Math.max(research.score, competitors.score, drafts.score, posts.score,
+    archive.copied_passage ? 80 : archive.similar_plot ? 40 : 0);
   const issues = [];
+  if (archive.copied_passage) issues.push("В архиве есть совпадение дословного фрагмента длиной от 12 слов.");
+  if (archive.similar_plot) issues.push("Похожи родственные связи, несколько событий и решение в финале. Проверьте сюжет.");
   const suggestions = [];
   if (research.score >= 34) issues.push(`Высокое сходство с исследовательским источником (${research.score}%).`);
   if (competitors.score >= 32) issues.push(`Высокое сходство со структурой конкурента (${competitors.score}%).`);
   if (drafts.score >= 38) issues.push(`Высокое сходство с предыдущим созданным черновиком (${drafts.score}%).`);
-  if (posts.score >= 36) issues.push(`Высокое сходство с нашей недавней публикацией Facebook (${posts.score}%).`);
+  if (posts.score >= 36) issues.push(`Высокое сходство с публикацией в архиве Facebook (${posts.score}%).`);
   if (issues.length) {
     suggestions.push("Сменить персонажей, место действия, ключевой предмет, поворот и финальную развязку.");
     suggestions.push("Использовать источники только как сигналы темы/структуры, не повторять формулировки.");
@@ -5550,7 +5581,7 @@ function contentSafetyOriginalityRisk(text = "", draft = {}) {
     risk: contentSafetyRiskLevel(maxScore, 30, 50),
     issues,
     suggestions,
-    best_matches: { research, competitors, drafts, posts }
+    best_matches: { research, competitors, drafts, posts, archive }
   };
 }
 
@@ -5577,7 +5608,7 @@ async function checkContentSafetyDraft(ref = "1", options = {}) {
   // The legacy keyword/dialogue heuristic trains old templates. A prose draft
   // that passed the independent reviewer and deterministic gate uses those
   // checks for style; the separate originality, platform, and policy checks remain.
-  const quality = draft.story_quality?.ready === true && draft.story_quality.engine === "openai"
+  const quality = draft.story_quality?.ready === true && ["openai", "owner_text"].includes(draft.story_quality.engine)
     ? { score: 0, risk: "low", issues: [], suggestions: [] }
     : contentSafetyQualityRisk(text, draft);
   const policy = contentSafetyPolicyRisk(text);
@@ -6335,10 +6366,50 @@ function editorialRewriteCandidateQuality(candidate = {}, similarity = {}) {
   return clampStyleScore(45 + hookSignals * 5 + emotionSignals * 2 + lengthScore + paragraphScore + dialogueScore - similarityPenalty);
 }
 
+function archiveScreen(draft) {
+  const excluded = contentSafetyExcludedDraftIds(draft.id || "", draft);
+  const sources = [
+    ...readGeneratedStories().filter(row => !excluded.has(row.id)).map(row => ({ type: "draft", text: row.full_story })),
+    ...readFacebookPosts().map(row => ({ type: "facebook", text: row.message })),
+    ...readResearchStories().map(row => ({ type: "research", text: row.summary })),
+    ...readStories().filter(row => !excluded.has(row.source_draft_id)).map(row => ({
+      type: "website", text: row.website_text || row.facebook_text
+    }))
+  ];
+  return screenArchive(draft.full_story, sources);
+}
+
+function proseFingerprint(draft) {
+  return crypto.createHash("sha256").update(JSON.stringify([draft.title, draft.full_story])).digest("hex");
+}
+
+function readyForCopy(draft) {
+  if (!draft?.story_quality?.ready) return false;
+  const digest = draft.story_quality.text_digest;
+  if (digest && digest !== proseFingerprint(draft)) return false;
+  const stats = archiveScreen(draft);
+  return !stats.copied_passage && !stats.similar_plot;
+}
+
+async function refreshStoryArchive() {
+  if (!pgPool) return;
+  const [posts, drafts, stories, research, safety] = await Promise.all([
+    pgPool.query("select * from facebook_posts order by total_score desc, published_at desc"),
+    pgPool.query("select * from generated_stories order by created_at desc"),
+    pgPool.query("select * from stories order by created_at desc"),
+    pgPool.query("select * from research_stories order by viral_score desc, similarity_score desc, created_at desc"),
+    pgPool.query("select * from content_safety_reviews order by created_at desc")
+  ]);
+  Object.assign(storageCache, {
+    facebookPosts: posts.rows, generatedStories: drafts.rows.map(normalizeGeneratedStoryRow),
+    stories: stories.rows, researchStories: research.rows,
+    contentSafetyReviews: safety.rows.map(normalizeContentSafetyReviewRow)
+  });
+}
+
 function generatedStorySimilarityCheck(candidate = {}) {
   const candidateText = contentSafetyTextFromDraft(candidate);
   const sources = readGeneratedStories()
-    .slice(0, 100)
     .map((item) => ({
       source_type: item.revision_type || "generated",
       source_reference: item.id,
@@ -7480,6 +7551,9 @@ function cleanResearchUrl(rawUrl = "") {
 
 function normalizeResearchCategory(category = "") {
   const clean = String(category || "").trim().toLowerCase().replace(/[-_]+/g, " ");
+  const categoriesRu = { "семья": "family conflict", "наследство": "inheritance", "измена": "betrayal", "любовь": "love",
+    "мать и дочь": "family conflict", "теща и зять": "family conflict", "тёща и зять": "family conflict", "свекровь": "mother in law" };
+  if (Object.hasOwn(categoriesRu, clean)) return categoriesRu[clean];
   return researchCategories.includes(clean) ? clean : "family conflict";
 }
 
@@ -9964,27 +10038,51 @@ async function generateOriginalStoryV2(payload = {}, { allowExternal = false, de
     if (!bestCandidate || generationSimilarity.similarity_score < bestCandidate.generationSimilarity.similarity_score) {
       bestCandidate = candidate;
     }
-    if (generationSimilarity.similarity_score < 38) break;
+    if (generationSimilarity.similarity_score < 38 || (allowExternal && (payload.feature || payload.ownerDraft))) break;
   }
   commitNarrativeBatchMemory(sharedBatchMemory, bestCandidate?.memory);
   const profile = bestCandidate.profile;
   const diversity = bestCandidate.diversity;
-  const referencePassages = language === "ru" && allowExternal ? [
-    ...readGeneratedStories().slice(0, 60).map(item => item.full_story),
-    ...readFacebookPosts().slice(0, 60).map(item => item.message),
-    ...readResearchStories().slice(0, 60).map(item => item.summary)
-  ] : [];
-  const polished = language === "ru" ? await generatePolishedRussianStory({
-    brief: buildStoryBrief({ category, frame: diversity.frame_id, emotion, length, variant: baseFrameIndex }),
-    length,
-    fallback: bestCandidate.draft,
-    config: allowExternal ? storyTextConfig() : {},
-    similarityCheck: (candidate) => ({
-      ...generatedStorySimilarityCheck(candidate),
-      copied_passage: carriesCopiedPassage(candidate.full_story, referencePassages)
-    }),
-    deadline
-  }) : null;
+  const variant = Number(baseFrameIndex) || 0;
+  const brief = buildStoryBrief({ category, frame: diversity.frame_id, emotion, length, variant });
+  if (language === "ru" && allowExternal && !payload.ownerDraft && (payload.feature || storyTextConfig().apiKey)) {
+    brief.family = familyBrief(readFacebookPosts(), readGeneratedStories(), variant);
+    const requested = String(payload.category || "").trim().toLowerCase().replace(/ё/g,"е");
+    if (["мама и дочка", "мать и дочь", "мама и дочь"].includes(requested)) brief.family.relationship = ["мать", "дочь"];
+    if (["теща и зять", "зять и теща"].includes(requested)) brief.family.relationship = ["теща", "зять"];
+    if (["свекровь", "свекровь и невестка"].includes(requested)) brief.family.relationship = ["свекровь", "невестка"];
+  }
+  const similarityCheck = candidate => ({
+    ...generatedStorySimilarityCheck(candidate),
+    ...archiveScreen(candidate)
+  });
+  let polished = null;
+  if (language === "ru" && allowExternal && payload.ownerDraft) {
+    const owner = payload.ownerDraft;
+    const lint = inspectStory(owner, "feature");
+    const validation = validateLongformDraft(owner);
+    const similarity = similarityCheck(owner);
+    const issues = [...validation.issues, ...lint.issues];
+    if (similarity.copied_passage || similarity.similar_plot || similarity.similarity_score >= 38) issues.push("archive_match");
+    if (issues.length) throw new Error(issues.includes("archive_match") ? "owner_archive_match" : "story_text_quality_gate_failed");
+    polished = { draft: owner, similarity, quality: { ...lint, ready: true, engine: "owner_text", format: "feature",
+      chars: validation.chars, attempts: 0, editor_notes: [] } };
+  } else if (language === "ru" && allowExternal && payload.feature) {
+    polished = await generateFeatureStory({
+      brief, config: { apiKey: process.env.STORY_TEXT_PROVIDER === "openai" ? process.env.OPENAI_API_KEY : "",
+        model: process.env.STORY_TEXT_MODEL || process.env.OPENAI_STORY_MODEL || "gpt-4.1-mini" }, similarityCheck, deadline
+    });
+  } else if (language === "ru") {
+    polished = await generatePolishedRussianStory({
+      brief, length, fallback: bestCandidate.draft, config: allowExternal ? storyTextConfig() : {},
+      similarityCheck, deadline
+    });
+  }
+  if (polished) {
+    polished.quality.text_digest = proseFingerprint(polished.draft);
+    polished.quality.archive = { checked: polished.similarity.checked, facebook: polished.similarity.facebook,
+      empty: polished.similarity.empty, copied_passage: polished.similarity.copied_passage, similar_plot: polished.similarity.similar_plot };
+  }
   const draft = polished?.draft || bestCandidate.draft;
   const selectedSimilarity = polished?.similarity || bestCandidate.generationSimilarity;
   const generationSimilarity = {
@@ -10063,7 +10161,7 @@ async function generateOriginalStoryV2(payload = {}, { allowExternal = false, de
     content_safety_review: contentSafety.review || null,
     editorial_review: editorialReview.review || null,
     safety: {
-      copied_research_text: false,
+      copied_research_text: Boolean(selectedSimilarity.copied_passage),
       source_links_only_for_inspiration: true,
       approval_required: true,
       publish_allowed: false
@@ -10074,7 +10172,7 @@ async function generateOriginalStoryV2(payload = {}, { allowExternal = false, de
 async function generateOriginalStoriesV2(payload = {}, { allowExternal = false } = {}) {
   const count = Math.max(1, Math.min(Number(payload.count || 3), 8));
   // Bound network time across the batch; Telegram/Vercel requests have a shared time limit.
-  const deadline = Date.now() + 23500;
+  const deadline = Date.now() + (allowExternal && payload.feature ? 148000 : 23500);
   const generated = [];
   const contentSafetyReviews = [];
   const emotionTimelines = [];
@@ -12779,9 +12877,9 @@ async function telegramButtonGuide(chatId, text = "") {
       "Я создам оригинальные черновики на основе Мозга проекта, анализа Facebook и найденных исследовательских сигналов.",
       "",
       "Попробуйте:",
-      "/создать измена 3",
-      "/создать любовь 5",
-      "/создать наследство 3",
+      "/создать рассказ мать и дочь",
+      "/создать рассказ тёща и зять",
+      "Можно приложить свой файл .txt с подписью /импорт.",
       "",
       "После генерации:",
       "/черновики",
@@ -13286,17 +13384,63 @@ async function updateGeneratedDraftStatusByNumber(numberText, status) {
   return updated.find((item) => item.id === draft.id);
 }
 
-async function telegramGenerateStory(chatId, args = [], allowExternal = false) {
+async function importOwnerStory(chatId, doc) {
+  const formatMessage = "Отправьте свой рассказ файлом .txt в UTF-8 до 80 КБ. На первой строке заголовок, дальше рассказ от 8 000 до 20 000 знаков. Между абзацами оставьте пустую строку.";
+  if (!/\.txt$/iu.test(doc.file_name || "") || !(doc.file_size > 0 && doc.file_size <= 80000)) {
+    return sendTelegramMessage(chatId, formatMessage);
+  }
+  let raw;
+  try {
+    const file = await telegramApi("getFile", { file_id: doc.file_id });
+    const target = file?.result?.file_path;
+    if (!file?.ok || !/^documents\/[A-Za-z0-9_-]+\.txt$/i.test(target) || file.result.file_size > 80000) throw new Error();
+    const response = await fetch("https://api.telegram.org/file/bot" + process.env.BOT_TOKEN + "/" + target, {
+      signal: AbortSignal.timeout(9000), redirect: "error"
+    });
+    if (!response.ok || Number(response.headers.get("content-length")) > 80000) throw new Error();
+    const bytes = await response.arrayBuffer();
+    if (bytes.byteLength > 80000) throw new Error();
+    raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n?/gu, "\n").trim();
+  } catch {
+    return sendTelegramMessage(chatId, formatMessage);
+  }
+  const [title, ...lines] = raw.split("\n");
+  const full_story = lines.join("\n").trim();
+  const draft = { title: title.trim(), full_story, hook: full_story.split(/\n\s*\n/u)[0], moral: "" };
+  if (!validateLongformDraft(draft).ok || /[\u0000-\u0008\u000B-\u001F]/u.test(raw)) {
+    return sendTelegramMessage(chatId, formatMessage);
+  }
+  return telegramGenerateStory(chatId, ["рассказ", "семья"], true, draft);
+}
+
+async function telegramGenerateStory(chatId, args = [], allowExternal = false, ownerDraft = null) {
   const parts = [...args];
   const format = { "короткая": "short", "средняя": "medium", "длинная": "long" };
   const first = String(parts[0] || "").toLowerCase();
-  const length = Object.hasOwn(format, first) ? format[parts.shift().toLowerCase()] : "medium";
-  const { category, count } = parseTelegramCategoryAndCount(parts, "betrayal", 1);
-  const result = await generateOriginalStoriesV2({ category, length, count }, { allowExternal });
+  const feature = first === "рассказ";
+  if (feature) parts.shift();
+  const length = feature ? "long" : Object.hasOwn(format, first) ? format[parts.shift().toLowerCase()] : "medium";
+  const { category, count } = parseTelegramCategoryAndCount(parts, feature ? "семья" : "betrayal", 1);
+  if (feature && (!allowExternal || (!ownerDraft && !(process.env.STORY_TEXT_PROVIDER === "openai" && process.env.OPENAI_API_KEY)))) {
+    return sendTelegramMessage(chatId, "Генерация больших рассказов отключена. Свой рассказ можно прислать файлом .txt с подписью /импорт.");
+  }
+  let result;
+  try {
+    result = await generateOriginalStoriesV2({ category, length, count: feature ? 1 : count, feature, ownerDraft }, { allowExternal });
+  } catch (error) {
+    const message = error.message === "owner_archive_match" ? "В архиве есть похожий текст или сюжет. Второй экземпляр не добавлен."
+      : error.message === "story_text_quality_gate_failed" ? "Текст не прошёл проверку длины, структуры или повторов. Проверьте абзацы и начало рассказа."
+      : "Подготовку рассказа завершить не удалось. Проверьте /черновики перед повторной попыткой.";
+    return sendTelegramMessage(chatId, message);
+  }
   const previews = result.stories.map((story, index) => [
     `${index + 1}. ${story.title}`,
     `эмоция: ${telegramRuLabel(story.emotion)}`,
     `объём: ${story.story_quality?.word_count ?? "не проверен"} слов`,
+    story.story_quality?.archive?.facebook ? `сверено с публикациями Facebook: ${story.story_quality.archive.facebook}` : "архив Facebook пуст, сверка с прошлыми публикациями недоступна",
+    ...(story.story_quality?.archive?.copied_passage ? ["Найден совпадающий фрагмент."] : []),
+    ...(story.story_quality?.archive?.similar_plot ? ["Есть похожее сочетание событий и развязки."] : []),
+    ...(story.story_quality?.editor_notes || []),
     `редакционная оценка: ${story.editorial_review?.editorial_score || "ожидается"}/100`,
     `проверка текста: ${story.story_quality?.ready && story.content_safety_review?.recommendation === "safe" ? "пройдена, прочитайте перед публикацией" : "не пройдена, выгрузка закрыта"}`,
     `крючок: ${story.hook}`
@@ -13846,30 +13990,23 @@ async function telegramDraftDetails(chatId, numberText) {
     `<b>${escapeHtml(draft.title)}</b>`,
     `категория: ${escapeHtml(telegramRuLabel(draft.category || ""))}`,
     `эмоция: ${escapeHtml(telegramRuLabel(draft.emotion || ""))}`,
-    `оценка: ${Number(draft.viral_prediction_score || 0)}/100`,
-    `статус: ${escapeHtml(draft.status || "needs_approval")}`,
+    `знаков: ${String(draft.full_story || "").length}`,
+    `статус: ${escapeHtml(telegramRuLabel(draft.status || "needs_approval"))}`,
     "",
-    `<b>Крючок</b>`,
-    escapeHtml(draft.hook || ""),
-    "",
-    `<b>Полная история</b>`,
+    "<b>Полная история</b>",
     escapeHtml(draft.full_story || ""),
     "",
-    `<b>Мораль</b>`,
-    escapeHtml(draft.moral || ""),
-    "",
-    `<b>Image prompt</b>`,
-    escapeHtml(draft.image_prompt || ""),
-    "",
-    `<b>Почему может сработать</b>`,
-    escapeHtml(draft.why_it_should_work || ""),
+    ...(draft.story_quality?.editor_notes || []).map(note => escapeHtml(note)),
+    draft.story_quality?.archive?.facebook
+      ? `Сверено с публикациями Facebook: ${draft.story_quality.archive.facebook}.`
+      : "Для сравнения нет загруженных публикаций Facebook.",
     "",
     "Нужна проверка. Используйте /одобрить 1 или /отклонить 1. Автопубликации нет."
   ].join("\n");
   return sendTelegramLongMessage(chatId, header, mainTelegramKeyboard());
 }
 
-async function telegramExportFullStory(chatId, ref = "1") {
+async function telegramExportFullStory(chatId, ref = "1", excerpt = false) {
   if (!process.env.CHAT_ID || String(chatId) !== String(process.env.CHAT_ID)) {
     return sendTelegramMessage(chatId, "Выгрузка доступна только владельцу.");
   }
@@ -13878,14 +14015,19 @@ async function telegramExportFullStory(chatId, ref = "1") {
   if (draft.status !== "approved") {
     return sendTelegramMessage(chatId, "Здесь можно забрать только одобренную историю. Сначала прочитайте черновик и одобрите его.", mainTelegramKeyboard());
   }
-  if (draft.story_quality?.ready === false) {
+  if (!draft.story_quality?.ready) {
     return sendTelegramMessage(chatId, "История не прошла проверку текста. Для публикации выберите другую или доработайте эту.", mainTelegramKeyboard());
   }
   const safety = latestContentSafetyReviewForDraft(draft.id);
   if (draft.story_quality && safety?.recommendation !== "safe") {
     return sendTelegramMessage(chatId, "История не прошла проверку безопасности и оригинальности. Выберите другой черновик.", mainTelegramKeyboard());
   }
-  const story = String(draft.full_story || "").trim();
+  if (!readyForCopy(draft)) {
+    return sendTelegramMessage(chatId, "Проверка перед выгрузкой выявила изменения или совпадение с архивом. Повторите проверку текста.", mainTelegramKeyboard());
+  }
+  const complete = String(draft.full_story || "").trim();
+  const story = excerpt ? facebookExcerpt(complete) : complete;
+  if (excerpt && !story) return sendTelegramMessage(chatId, "Не нашёл подходящей границы между абзацами. Доступен полный текст.");
   const title = String(draft.title || "").trim();
   if (!story) return sendTelegramMessage(chatId, "У этой истории нет полного текста.", mainTelegramKeyboard());
   const alreadyHasTitle = title && story.split(/\r?\n/, 1)[0].trim() === title;
@@ -13896,7 +14038,7 @@ async function telegramExportFullStory(chatId, ref = "1") {
   } else {
     const form = new FormData();
     form.append("chat_id", String(chatId));
-    form.append("document", new Blob([text], { type: "text/plain;charset=utf-8" }), "story-for-facebook.txt");
+    form.append("document", new Blob([text], { type: "text/plain;charset=utf-8" }), excerpt ? "story-excerpt.txt" : "story-for-facebook.txt");
     result = await telegramApi("sendDocument", form, true);
   }
   if (!result?.ok) return sendTelegramMessage(chatId, "Telegram не принял текст. Попробуйте ещё раз.", mainTelegramKeyboard());
@@ -13907,15 +14049,17 @@ async function telegramApproveCommand(chatId, id) {
   if (!id) return telegramDrafts(chatId);
   if (/^\d+$/.test(String(id))) {
     const selected = generatedDraftByNumber(id);
-    if (selected?.story_quality?.ready === false) {
+    if (selected && !selected.story_quality?.ready) {
       return sendTelegramMessage(chatId, "Этот черновик не прошёл проверку текста. Доработайте его или выберите другую историю.", mainTelegramKeyboard());
     }
     if (selected?.story_quality && latestContentSafetyReviewForDraft(selected.id)?.recommendation !== "safe") {
       return sendTelegramMessage(chatId, "Черновик не прошёл проверку безопасности и оригинальности.", mainTelegramKeyboard());
     }
+    if (selected && !readyForCopy(selected)) return sendTelegramMessage(chatId, "В тексте есть изменения или совпадение с архивом. Одобрение остановлено.");
     const draft = await updateGeneratedDraftStatusByNumber(id, "approved");
     return sendTelegramMessage(chatId, draft ? `Черновик ${id} одобрен: ${escapeHtml(draft.title)}\nМатериал не опубликован.` : "Черновик не найден. Используйте /черновики, чтобы увидеть номера 1-10.", draft ? {
-      inline_keyboard: [[{ text: "📋 Забрать полный текст", callback_data: `copy_story:${draft.id}` }]]
+      inline_keyboard: [[{ text: "📋 Забрать полный текст", callback_data: `copy_story:${draft.id}` }],
+        [{ text: "Отрывок без ссылки", callback_data: `excerpt:${draft.id}` }]]
     } : mainTelegramKeyboard());
   }
   const result = setStoryStatusFromTelegram(id, "approve");
@@ -14421,6 +14565,10 @@ async function telegramHelp(chatId) {
     "/старт — главное меню",
     "/статус — статус системы",
     "/поиск измена — найти идеи и тренды",
+    "/создать рассказ мать и дочь — большой рассказ для читателей 40+",
+    "/создать рассказ тёща и зять — один рассказ на 8–20 тысяч знаков",
+    "/импорт — укажите в подписи к своему файлу .txt",
+    "/отрывок 1 — первая половина до границы абзаца, без ссылки",
     "/создать короткая семья — создать одну историю на 250–400 слов",
     "/создать средняя семья — создать одну историю на 500–750 слов",
     "/текст_для_фейсбука 1 — чистый полный текст после одобрения",
@@ -14670,6 +14818,7 @@ async function handleTelegramCallback(callback) {
   }
   await telegramApi("answerCallbackQuery", { callback_query_id: callback.id });
   if (data.startsWith("pkg:")) return handlePublishingPackageCallback(chatId, data);
+  if (data.startsWith("excerpt:")) return telegramExportFullStory(chatId, data.slice("excerpt:".length), true);
   if (data.startsWith("copy_story:")) return telegramExportFullStory(chatId, data.slice("copy_story:".length));
   if (data === "menu:start") return telegramStart(chatId);
   if (data === "menu:stories") return telegramStories(chatId);
@@ -14751,6 +14900,10 @@ async function handleTelegramUpdate(update = {}, { trustedSource = false } = {})
     };
   }
   try {
+    const chat = update.message?.chat || update.callback_query?.message?.chat;
+    if (chat && process.env.CHAT_ID && String(chat.id) === String(process.env.CHAT_ID)) {
+      await refreshStoryArchive();
+    }
     if (update.message) await handleTelegramMessage(update.message, { trustedSource });
     if (update.callback_query) await handleTelegramCallback(update.callback_query);
     await completeTelegramUpdate(claim.update_id, "processed");
@@ -14773,6 +14926,12 @@ async function handleTelegramMessage(message, { trustedSource = false } = {}) {
   if (process.env.CHAT_ID && String(chatId) !== String(process.env.CHAT_ID)) {
     return sendTelegramMessage(chatId, "Этот бот привязан к другому CHAT_ID.");
   }
+  if (message.document && /^\/(?:импорт|import)(?:@\w+)?$/iu.test(String(message.caption || "").trim())) {
+    if (!trustedSource || !process.env.BOT_TOKEN || !process.env.CHAT_ID ||
+      String(chatId) !== String(process.env.CHAT_ID) || message.chat.type !== "private" ||
+      String(message.from?.id) !== String(chatId)) return null;
+    return importOwnerStory(chatId, message.document);
+  }
   if (text === "🧠 Статус") return telegramStatus(chatId);
   if (text === "📚 Черновики") return telegramDrafts(chatId);
   if (text === "✅ Готово к публикации") return telegramReadyPackages(chatId);
@@ -14788,7 +14947,8 @@ async function handleTelegramMessage(message, { trustedSource = false } = {}) {
   if (command === "/analyze" || command === "/анализ") return telegramAnalyze(chatId);
   if (command === "/research" || command === "/поиск") return telegramResearch(chatId, args.join(" "));
   if (command === "/generate" || command === "/создать") {
-    const allowExternal = trustedSource && Boolean(process.env.BOT_TOKEN && process.env.CHAT_ID);
+    const allowExternal = trustedSource && Boolean(process.env.BOT_TOKEN && process.env.CHAT_ID) &&
+      message.chat.type === "private" && String(message.from?.id) === String(chatId);
     return telegramGenerateStory(chatId, args, allowExternal);
   }
   if (command === "/ideas") return telegramIdeas(chatId);
@@ -14834,6 +14994,7 @@ async function handleTelegramMessage(message, { trustedSource = false } = {}) {
   if (command === "/compare" || command === "/сравнить") return telegramCompareDrafts(chatId, args[0] || "1", args[1] || "2");
   if (command === "/stats" || command === "/статистика") return telegramStats(chatId);
   if (command === "/drafts" || command === "/черновики") return telegramDrafts(chatId);
+  if (command === "/excerpt" || command === "/отрывок") return telegramExportFullStory(chatId, args[0], true);
   if (command === "/facebook_text" || command === "/текст_для_фейсбука") return telegramExportFullStory(chatId, args[0]);
   if (command === "/draft" || command === "/черновик") return telegramDraftDetails(chatId, args[0]);
   if (command === "/approve" || command === "/одобрить") return telegramApproveCommand(chatId, args[0]);
@@ -16811,7 +16972,8 @@ const privateEditorWebPages = new Set([
 ]);
 
 function storyEditorWebIsPrivate() {
-  return process.env.ENABLE_OPENAI_STORIES === "true" || Boolean(process.env.EDITOR_ADMIN_PASSWORD);
+  return Boolean(process.env.VERCEL || process.env.NODE_ENV === "production" || process.env.STORY_TEXT_PROVIDER === "openai" ||
+    process.env.ENABLE_OPENAI_STORIES === "true" || process.env.EDITOR_ADMIN_PASSWORD);
 }
 
 function requireStoryEditorWebOwner(req, res) {
@@ -16863,7 +17025,7 @@ async function handleApi(req, res, pathname) {
         crypto.createHash("sha256").update(expectedSecret).digest(),
         crypto.createHash("sha256").update(receivedSecret).digest()
       );
-    if ((expectedSecret || process.env.ENABLE_OPENAI_STORIES === "true") && !verifiedSecret) {
+    if ((expectedSecret || storyEditorWebIsPrivate()) && !verifiedSecret) {
       console.warn("Telegram webhook rejected: secret token mismatch.");
       return sendJson(res, 403, {
         ok: false,
@@ -16872,6 +17034,9 @@ async function handleApi(req, res, pathname) {
       });
     }
     try {
+      if (storyEditorWebIsPrivate() && (!process.env.CHAT_ID || !process.env.BOT_TOKEN)) {
+        return sendJson(res, 503, { ok: false, code: "telegram_owner_unconfigured" });
+      }
       const update = await parseBody(req);
       const result = await handleTelegramUpdate(update, { trustedSource: verifiedSecret });
       return sendJson(res, 200, result);
@@ -16880,7 +17045,7 @@ async function handleApi(req, res, pathname) {
       return sendJson(res, 200, {
         ok: false,
         code: "telegram_webhook_failed",
-        message: error.message
+        message: "Обработка команды не завершена."
       });
     }
   }
@@ -17577,18 +17742,21 @@ async function router(req, res) {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     const pathname = decodeURIComponent(url.pathname);
 
+    if ((process.env.VERCEL || process.env.NODE_ENV === "production") && (!pgPool || storageMode !== "postgres")) {
+      return sendJson(res, 503, { ok: false, code: "storage_unavailable" });
+    }
     const telegramIngress = req.method === "POST" &&
       (pathname === "/api/telegram/webhook" || pathname === "/api/telegram/send-package");
     const privateRoute = privateEditorWebPages.has(pathname) || pathname.startsWith("/story-preview/") ||
       (pathname.startsWith("/api/") && !telegramIngress);
     if (storyEditorWebIsPrivate() && privateRoute && !requireStoryEditorWebOwner(req, res)) return;
-    if (pathname.startsWith("/api/")) return handleApi(req, res, pathname);
+    if (pathname.startsWith("/api/")) return await handleApi(req, res, pathname);
     if (pathname.startsWith("/assets/") || pathname === "/styles.css" || pathname === "/admin.js") {
       if (serveStatic(res, pathname)) return;
     }
     if (pathname === "/auth/facebook/start") return startFacebookOAuth(req, res);
     if (pathname === "/auth/facebook/callback") return handleFacebookOAuthCallback(req, res, url);
-    if (pathname === "/") return send(res, 200, renderHome());
+    if (pathname === "/") return send(res, 200, renderHome(url.searchParams.get("category") || ""));
     if (pathname === "/admin") return send(res, 200, renderAdmin());
     if (pathname === "/facebook-setup-wizard") return send(res, 200, renderFacebookSetupWizard(req));
     if (pathname === "/facebook-connect") return send(res, 200, renderFacebookConnect(url, req));
@@ -17660,7 +17828,7 @@ async function router(req, res) {
 
     return send(res, 404, layout("Страница не найдена", `${renderHeader()}<main class="empty-state"><h1>Страница не найдена</h1></main>`));
   } catch (error) {
-    send(res, 500, layout("Ошибка", `${renderHeader()}<main class="empty-state"><h1>Ошибка сервера</h1><p>${escapeHtml(error.message)}</p></main>`));
+    if (!res.headersSent) sendJson(res, 500, { ok: false, code: "request_failed" });
   }
 }
 

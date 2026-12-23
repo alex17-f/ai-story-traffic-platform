@@ -10,6 +10,12 @@ const root = path.join(__dirname, "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "story-export-test-"));
 const log = path.join(tmp, "telegram.jsonl");
 const hook = path.join(tmp, "telegram-fixture.js");
+const sample = require("./fixtures/family-draft");
+const manuscript = process.env.LOCAL_MANUSCRIPT
+  ? fs.readFileSync(process.env.LOCAL_MANUSCRIPT, "utf8").trim()
+  : sample.title + "\n\n" + sample.full_story;
+const sourceFile = path.join(tmp, "input.txt");
+fs.writeFileSync(sourceFile, manuscript);
 const title = "Знакомый голос";
 const short = "Марина вышла на улицу.\n\n— Это ты? — сказала она. <Текст & знак>";
 const long = "Первый абзац.\n\n" + "Утром поезд прошёл мимо станции. ".repeat(160).trim() + "\n\nПоследний абзац.";
@@ -32,6 +38,10 @@ fs.writeFileSync(hook, `
       if (target.hostname === "127.0.0.1") return fetchOriginal(url, opts);
       throw new Error("Unmocked network request");
     }
+    if (target.pathname.endsWith("/getFile")) {
+      return Response.json({ok:true,result:{file_path:"documents/input.txt",file_size:fs.statSync(process.env.FILE_FIXTURE).size}});
+    }
+    if (target.pathname.endsWith("/documents/input.txt")) return new Response(fs.readFileSync(process.env.FILE_FIXTURE));
     const method = target.pathname.split("/").pop();
     const isForm = opts.body instanceof FormData;
     const body = isForm ? {
@@ -55,7 +65,7 @@ async function run() {
       DATABASE_URL: "", BOT_TOKEN: "fake-token-for-mock", CHAT_ID: "1",
       TELEGRAM_DRY_RUN: "false", TELEGRAM_WEBHOOK_SECRET: "test-secret",
       TELEGRAM_WEBHOOK_URL: "https://example.test/api/telegram/webhook",
-      TEST_TELEGRAM_LOG: log, OPENAI_API_KEY: "", PORT: String(port) },
+      TEST_TELEGRAM_LOG: log, FILE_FIXTURE: sourceFile, OPENAI_API_KEY: "", PORT: String(port) },
     stdio: ["ignore", "ignore", "inherit"]
   });
   const base = `http://127.0.0.1:${port}`;
@@ -102,7 +112,27 @@ async function run() {
     const prior = output();
     await update(copy("short", 99));
     assert.deepEqual(output(), prior, "wrong chat must not receive the story");
-    console.log("Telegram manual export: approval, identity, exact text, long file, quality gate, owner-only callback passed.");
+    const attachment = { message: { from:{id:1}, chat:{type:"private",id:1}, caption:"/импорт",
+      document: {file_name:"story.txt",file_id:"sample",file_size:fs.statSync(sourceFile).size} } };
+    const manual = await update(attachment);
+    assert.match(manual.body.text, /Создано черновиков: 1/);
+    const drafts = () => JSON.parse(fs.readFileSync(path.join(tmp,"generated_stories.json"),"utf8"));
+    const imported = drafts().find(item=>item.story_quality.engine==="owner_text");
+    assert(imported?.story_quality?.ready);
+    assert.equal(imported.status,"needs_approval");
+    assert.equal(imported.publish_allowed,false);
+    assert.match((await update(copy(imported.id))).body.text, /только одобренную/);
+    const decision = await update(message("/одобрить 1"));
+    assert.match(decision.body.text,/одобрен/);
+    assert.equal((await update(copy(imported.id))).body.text, manuscript);
+    const excerpt = (await update(message("/отрывок 1"))).body.text;
+    assert(manuscript.startsWith(excerpt+"\n\n"));
+    assert(excerpt.length / manuscript.length >= 0.39 && excerpt.length / manuscript.length <= 0.61);
+    const repeated = await update(attachment);
+    assert.match(repeated.body.text, /В архиве есть похожий/);
+    assert.equal(drafts().length,5);
+    assert.equal(drafts().find(item=>item.id===imported.id).publish_allowed,false);
+    console.log("Telegram import, approval, exact manual export and duplicate protection passed.", manuscript.length, excerpt.length);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill();

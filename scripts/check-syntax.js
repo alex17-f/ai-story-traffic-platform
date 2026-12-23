@@ -1,6 +1,6 @@
 const { spawnSync } = require("child_process");
 
-const files = ["server.js", "public/admin.js", "api/index.js"];
+const files = ["server.js", "public/admin.js", "api/index.js", "lib/archive.js", "lib/feature-story.js", "lib/story-quality.js", "lib/longform-writer.js"];
 
 for (const file of files) {
   const result = spawnSync(process.execPath, ["--check", file], {
