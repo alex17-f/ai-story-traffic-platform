@@ -48,6 +48,22 @@ create unique index if not exists publishing_packages_campaign_idx
   on publishing_packages (campaign_id)
   where campaign_id is not null and campaign_id <> '';
 
+-- On a fresh database these ALTERs run before the runtime schema helpers.
+create table if not exists prepublish_previews (
+  id text primary key,
+  package_id text not null,
+  post_text text not null,
+  image_prompt_id text,
+  scheduled_time timestamptz,
+  safety_score integer not null default 0,
+  editorial_score integer not null default 0,
+  readiness_score integer not null default 0,
+  expected_reaction text,
+  risk_warnings_json jsonb not null default '[]'::jsonb,
+  checklist_json jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now()
+);
+
 alter table prepublish_previews add column if not exists visual_concept_id text;
 alter table prepublish_previews add column if not exists preferred_image_prompt text;
 alter table prepublish_previews add column if not exists visual_quality_review_id text;
